@@ -19,6 +19,7 @@ from openbb_core.provider.standard_models.financial_annotations import (
     FinancialDataAnnotation,
     FinancialFieldTemplate,
     FinancialQueryAnnotation,
+    ProceduralBounds,
     ResponsePolicy,
     render_field_templates,
 )
@@ -57,6 +58,7 @@ class FMPCalendarEarningsQueryParams(CalendarEarningsQueryParams):  # noqa: D101
     financial_query_annotation: ClassVar[FinancialQueryAnnotation] = (
         FinancialQueryAnnotation(
             provider_policy="explicit",
+            procedural_bounds=ProceduralBounds(max_symbols=1),
             response_policy=ResponsePolicy(mode="clip", max_rows=_MAX_ROWS),
             runtime_properties=["bounds", "effective_query", "retrieved_at"],
         )
@@ -64,10 +66,21 @@ class FMPCalendarEarningsQueryParams(CalendarEarningsQueryParams):  # noqa: D101
 
     start_date: date
     end_date: date
+    symbol: str | None = Field(default=None, min_length=1, max_length=50)
 
     _validate_dates = field_validator("start_date", "end_date", mode="before")(
         _civil_date
     )
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def single_symbol(cls, value: object) -> str:
+        """Admit one listing identity when a local filter is supplied."""
+        if not isinstance(value, str) or not re.fullmatch(
+            r"[A-Za-z0-9^][A-Za-z0-9.^=-]{0,49}", value
+        ):
+            raise ValueError("One listing identity required")
+        return value.upper()
 
     @model_validator(mode="after")
     def validate_window(self) -> Self:
@@ -228,13 +241,15 @@ class FMPCalendarEarningsFetcher(
         data: FMPAcquisition,
         **kwargs: Any,
     ) -> AnnotatedResult[list[FMPCalendarEarningsData]]:
-        """Validate all rows before clipping in source order."""
+        """Validate the acquisition, then clip matching earnings in source order."""
         if not isinstance(data.payload, list) or not data.payload:
             raise FinancialError("invalid_response", provider="fmp")
         rows = [
             validate_financial_result(FMPCalendarEarningsData, row, provider="fmp")
             for row in data.payload
         ]
+        if query.symbol is not None:
+            rows = [row for row in rows if row.symbol.upper() == query.symbol]
         truncated = len(rows) > _MAX_ROWS
         rows = rows[:_MAX_ROWS]
         metadata = _metadata(query, rows, data, truncated)
@@ -262,7 +277,7 @@ def _metadata(
             endpoint=_ENDPOINT,
             documentation="https://site.financialmodelingprep.com/developer/docs",
         ),
-        effective_query=query.model_dump(mode="json"),
+        effective_query=query.model_dump(mode="json", exclude_none=True),
         fields=fields,
         observation_date_field="report_date",
         bounds=FinancialBounds(
